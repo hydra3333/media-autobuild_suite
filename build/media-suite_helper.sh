@@ -157,10 +157,15 @@ vcs_get_latest_tag() {
 
 # vcs_set_url https://github.com/FFmpeg/FFmpeg.git
 vcs_set_url() {
-    if vcs_test_remote "$1"; then
+    local conf
+    conf=$'\n'$(git config --get-regexp '^remote\.origin\.(url|fetch|followremotehead)$')$'\n'
+    if [[ $conf != *$'\n'"remote.origin.url $1"$'\n'* ]] && vcs_test_remote "$1"; then
         git remote set-url origin "$1"
     fi
-    git config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"
+    [[ $conf == *$'\nremote.origin.fetch +refs/heads/*:refs/remotes/origin/*\n'* ]] ||
+        git config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"
+    [[ $conf == *$'\nremote.origin.followremotehead always\n'* ]] ||
+        git config remote.origin.followremotehead always
 }
 
 # vcs_clone https://gitlab.com/libtiff/libtiff.git tiff v4.1.0
@@ -194,7 +199,6 @@ vcs_fetch() (
     set -x
     [[ -f $(git rev-parse --git-dir)/shallow ]] && unshallow="--unshallow" || unshallow=''
     git fetch --all -Ppft $unshallow
-    git remote set-head -a origin
 )
 
 # do_mabs_clone "$vcsURL" "$vcsFolder" "$ref"
@@ -251,7 +255,7 @@ do_vcs() {
 
     # try to see if we can "resolve" the currently provided ref to a commit,
     # excluding special tags that we will resolve later. Ignore it if it's
-    # a specific head. glslang's HEAD != their main branch somehow.
+    # a specific head.
     case $ref in
     LATEST | GREATEST | *\**) ;;
     origin/HEAD | origin/* | HEAD) ;;
@@ -327,7 +331,7 @@ do_git_submodule() {
 }
 
 guess_dirname() {
-    expr "$1" : '\(.\+\)\.\(tar\(\.\(gz\|bz2\|xz\|lz\)\)\?\|7z\|zip\)$'
+    expr "$1" : '\(.\+\)\.\(tar\(\.\(gz\|bz2\|xz\|lz\)\)\?\|7z\|zip\|rar\)$'
 }
 
 check_hash() {
@@ -439,11 +443,16 @@ do_wget() {
 real_extract() {
     local archive="$1" dirName="$2" archive_type strip_comp=''
     [[ -z $archive ]] && return 1
-    archive_type=$(expr "$archive" : '.\+\(tar\(\.\(gz\|bz2\|xz\|lz\)\)\?\|7z\|zip\)$')
-    [[ ! $dirName ]] && dirName=$(guess_dirname "$archive" || echo "${archive}")
+    case $archive in
+    *.tar.*) archive_type=tar.${archive##*.} ;;
+    *) archive_type=${archive##*.} ;;
+    esac
     case $archive_type in
-    zip | 7z)
+    zip | 7z | rar | gz | bz2 | xz)
         7z x -aoa -o"$dirName" "$archive"
+        case $archive_type in
+        gz | bz2 | xz) return ;;
+        esac
         ;;
     tar*)
         [[ -n $dirName && ! -d $dirName ]] && mkdir -p "$dirName"
@@ -472,7 +481,15 @@ real_extract() {
 do_extract() {
     local nocd="${nocd:-false}"
     local archive="$1" dirName="$2"
-    # accepted: zip, 7z, tar, tar.gz, tar.bz2 and tar.xz
+    # accepted: zip, 7z, rar, tar, tar.gz, tar.bz2, tar.xz, tar.lz, gz, bz2 and xz
+    case $archive in
+    *.tar.gz | *.tar.bz2 | *.tar.xz) ;;
+    *.gz | *.bz2 | *.xz)
+        log "extract" real_extract "$archive" "${dirName:-.}"
+        [[ -z $dirName ]] || $nocd || cd_safe "$dirName"
+        return
+        ;;
+    esac
     [[ -z $dirName ]] && dirName=$(guess_dirname "$archive")
     if [[ $dirName != "." && -d $dirName ]]; then
         if [[ $suiteMode == yes && ! -f \
@@ -482,7 +499,7 @@ do_extract() {
     elif [[ -d $dirName ]]; then
         $nocd || cd_safe "$dirName"
         return 0
-    elif ! expr "$archive" : '.\+\(tar\(\.\(gz\|bz2\|xz\|lz\)\)\?\|7z\|zip\)$' > /dev/null; then
+    elif ! expr "$archive" : '.\+\(tar\(\.\(gz\|bz2\|xz\|lz\)\)\?\|7z\|zip\|rar\)$' > /dev/null; then
         return 0
     fi
     log "extract" real_extract "$archive" "$dirName"
@@ -542,7 +559,7 @@ do_strip() {
 
 do_pack() {
     local file
-    local cmd=(/opt/bin/upx -9 -qq)
+    local cmd=("$MINGW_PREFIX"/bin/upx -9 -qq)
     local nopack=""
     local exts="exe|dll"
     enabled_any libtls openssl && nopack="ffmpeg|mpv"
@@ -628,6 +645,9 @@ file_installed() {
         ;;
     *.pc)
         file="lib/pkgconfig/$1"
+        if [[ ! -e $LOCALDESTDIR/$file && -e $LOCALDESTDIR/share/pkgconfig/$1 ]]; then
+            file="share/pkgconfig/$1"
+        fi
         ;;
     *.a | *.la | *.lib)
         file="lib/$1"
@@ -683,7 +703,7 @@ pc_exists() {
         local _pkg=${opt%% *}
         local _check=${opt#$_pkg}
         [[ $_pkg == "$_check" ]] && _check=""
-        [[ $_pkg == *.pc ]] || _pkg="${LOCALDESTDIR}/lib/pkgconfig/${_pkg}.pc"
+        [[ $_pkg == *.pc ]] || _pkg="$(file_installed "${_pkg}.pc")"
         $PKG_CONFIG --exists --silence-errors "${_pkg}${_check}" || return
     done
 }
@@ -791,6 +811,7 @@ do_getFFmpegConfig() {
         mapfile -t FFMPEG_DEFAULT_OPTS < <(do_readbatoptions_ffmpeg "ffmpeg_options_(builtin|basic)" /trunk/media-autobuild_suite.bat)
         [[ $ffmpegChoice != n ]] && mapfile -t -O "${#FFMPEG_DEFAULT_OPTS[@]}" FFMPEG_DEFAULT_OPTS < <(do_readbatoptions_ffmpeg "ffmpeg_options_zeranoe" /trunk/media-autobuild_suite.bat)
         [[ $ffmpegChoice == f ]] && mapfile -t -O "${#FFMPEG_DEFAULT_OPTS[@]}" FFMPEG_DEFAULT_OPTS < <(do_readbatoptions_ffmpeg "ffmpeg_options_full(|_shared)" /trunk/media-autobuild_suite.bat)
+        [[ $ffmpegChoice == f && $openh264 == source ]] && FFMPEG_DEFAULT_OPTS+=(--enable-libopenh264)
         echo "Imported default FFmpeg options from .bat"
     else
         if [[ -f "$LOCALBUILDDIR/ffmpeg_options_$bits.txt" ]]; then
@@ -816,48 +837,34 @@ do_getFFmpegConfig() {
     # we set these accordingly for static or shared
     do_removeOption "--(en|dis)able-(shared|static)"
 
-    # OK to use GnuTLS for rtmpdump if not nonfree since GnuTLS was built for rtmpdump anyway
-    # If nonfree will use SChannel if neither openssl/libtls or gnutls are in the options
-    if ! enabled_any libtls openssl gnutls &&
-        { enabled librtmp || [[ $rtmpdump == y ]]; }; then
-        if [[ $license == nonfree ]] ||
-            [[ $license == lgpl* && $rtmpdump == n ]]; then
-            do_addOption --enable-openssl
-        else
-            do_addOption --enable-gnutls
-        fi
-        do_removeOption "--enable-(gmp|gcrypt|mbedtls)"
+    if opt_exists FFMPEG_OPTS '^--enable-vulkan-static$'; then
+        do_simple_print -p "${orange}Warning: --enable-vulkan-static is unsupported with Vulkan-Shim-Loader; removing it and keeping FFmpeg's runtime Vulkan loading.${reset}"
+        do_removeOption --enable-vulkan-static
     fi
 
-    local _all_tls="--enable-(mbedtls|gnutls|openssl|libtls|schannel)"
-    if enabled_any libtls openssl && [[ $license != gpl* ]]; then
-        # prefer openssl/libtls if both are in options and not gpl
-
-        # prefer openssl over libtls if both enabled
-        local _prefer=libtls
-        if enabled openssl; then
-            _prefer=openssl
-        fi
-
-        do_removeOption "${_all_tls}"
-        do_addOption "--enable-${_prefer}"
-    elif enabled mbedtls; then
-        # prefer mbedtls if any other tls libs are enabled and gpl
-        do_removeOption "${_all_tls}"
-        do_addOption --enable-mbedtls
+    # Prefer the first requested TLS backend allowed by the license.
+    local tls=""
+    if enabled openssl && [[ $license != gpl ]]; then
+        tls=openssl # OpenSSL 3 requires version3 for GPL builds.
+    elif enabled libtls && [[ $license != gpl* ]]; then
+        tls=libtls
+    elif enabled mbedtls && [[ $license == lgplv3 || $license == gplv3 || $license == nonfree ]]; then
+        tls=mbedtls
     elif enabled gnutls; then
-        do_removeOption "${_all_tls}"
-        do_addOption --enable-gnutls
+        tls=gnutls
     elif ! disabled schannel; then
-        # fallback to schannel if no other tls libs are enabled
-        do_removeOption "${_all_tls}"
-        do_addOption --enable-schannel
+        tls=schannel
+    fi
+
+    do_removeOption "--enable-(mbedtls|gnutls|openssl|libtls|schannel)"
+    if [[ -n $tls ]]; then
+        do_addOption "--enable-$tls"
     fi
 
     if [[ $ffmpegKeepLegacyOpts == n ]]; then
-        enabled_any lib{vo-aacenc,aacplus,utvideo,dcadec,faac,ebur128,glslang,ndi_newtek,ndi-newtek,npp,shaderc,wavpack} netcdf &&
-            do_removeOption "--enable-(lib(vo-aacenc|aacplus|utvideo|dcadec|faac|ebur128|glslang|ndi_newtek|ndi-newtek|npp|shaderc|wavpack)|netcdf)" &&
-            sed -ri 's;--enable-(lib(vo-aacenc|aacplus|utvideo|dcadec|faac|ebur128|glslang|ndi_newtek|ndi-newtek|npp|shaderc|wavpack)|netcdf);;g' \
+        enabled_any lib{vo-aacenc,aacplus,utvideo,dcadec,faac,ebur128,glslang,ndi_newtek,ndi-newtek,npp,shaderc,wavpack} netcdf opengl &&
+            do_removeOption "--enable-(lib(vo-aacenc|aacplus|utvideo|dcadec|faac|ebur128|glslang|ndi_newtek|ndi-newtek|npp|shaderc|wavpack)|netcdf|opengl)" &&
+            sed -ri 's;--enable-(lib(vo-aacenc|aacplus|utvideo|dcadec|faac|ebur128|glslang|ndi_newtek|ndi-newtek|npp|shaderc|wavpack)|netcdf|opengl);;g' \
                 "$LOCALBUILDDIR/ffmpeg_options.txt"
     fi
 }
@@ -887,7 +894,7 @@ do_changeFFmpegConfig() {
     if [[ $license == gplv3 || $license == lgplv3 || $license == nonfree ]] && enabled_any "${version3[@]}"; then
         do_addOption --enable-version3
     else
-        do_removeOptions "${version3[*]/#/--enable-} --enable-version3"
+        do_removeOptions "${version3[@]/#/--enable-}" --enable-version3
     fi
 
     local nonfreehwaccel
@@ -895,7 +902,7 @@ do_changeFFmpegConfig() {
     if [[ $license == "nonfree" ]] && enabled_any "${nonfreehwaccel[@]}"; then
         do_addOption --enable-nonfree
     else
-        do_removeOptions "${nonfreehwaccel[*]/#/--enable-} --enable-nonfree"
+        do_removeOptions "${nonfreehwaccel[@]/#/--enable-}" --enable-nonfree
     fi
 
     # cuda-only workarounds
@@ -904,7 +911,6 @@ do_changeFFmpegConfig() {
             local fixed_CUDA_PATH_UNIX
             fixed_CUDA_PATH_UNIX="$(cygpath -u "$CUDA_PATH")"
             nvcc.exe --help &> /dev/null || export PATH="$PATH:$fixed_CUDA_PATH_UNIX/bin"
-            echo -e "${orange}FFmpeg and related apps will depend on Nvidia drivers!${reset}"
         fi
     else
         do_removeOption "--enable-cuda-nvcc"
@@ -917,7 +923,7 @@ do_changeFFmpegConfig() {
         if [[ $license == "nonfree" ]] && enabled gpl; then
             do_addOption --enable-nonfree
         elif [[ $license == gpl* ]]; then
-            do_removeOptions "${nonfreegpl[*]/#/--enable-}"
+            do_removeOptions "${nonfreegpl[@]/#/--enable-}"
         fi
         # no lgpl here because they are accepted with it
     fi
@@ -927,8 +933,8 @@ do_changeFFmpegConfig() {
         do_addOption --disable-stripping
     fi
 
-    # both openssl and mbedtls don't need gcrypt/gmp for rtmpe
-    enabled_any openssl mbedtls && do_removeOption "--enable-(gcrypt|gmp)"
+    # librtmp replaces native RTMP; OpenSSL/mbedTLS provide native RTMPE crypto.
+    enabled_any librtmp openssl mbedtls && do_removeOption "--enable-(gcrypt|gmp)"
 
     # remove libs that don't work with shared
     if [[ $ffmpeg =~ "shared" || $ffmpeg =~ "both" ]]; then
@@ -938,7 +944,8 @@ do_changeFFmpegConfig() {
         done
     fi
     if [[ $ffmpeg == "bothstatic" ]]; then
-        do_removeOption "--enable-(opencl|opengl|libopenh264)"
+        do_removeOption "--enable-opencl"
+        [[ $openh264 = source ]] || do_removeOption "--enable-libopenh264"
     fi
 }
 
@@ -1000,6 +1007,10 @@ do_getMpvConfig() (
     fi
     declare -A MPV_OPTS
     for opt in "${MPV_TEMP_OPTS[@]}"; do
+        if [[ $opt =~ ^(--default-library|-Ddefault_library)= ]]; then
+            echo "Ignored $opt, use mpv= in media-autobuild_suite.ini to pick the libmpv type" >&2
+            continue
+        fi
         if [[ $opt =~ ^-D ]]; then
             local opt_name="${opt#-D}"
             opt_name="${opt_name%%=*}"
@@ -1121,10 +1132,15 @@ do_removeOption() {
 }
 
 do_removeOptions() {
-    local option
-    local shared=$2
-    for option in $1; do
-        do_removeOption "$option" "$shared"
+    local varname="$1" arrayname option
+    if [[ ${varname#--} == "$varname" ]]; then
+        arrayname="$varname" && shift 1
+    else
+        arrayname="FFMPEG_OPTS"
+    fi
+
+    for option in "$@"; do
+        do_removeOption "$arrayname" "$option"
     done
 }
 
@@ -1168,14 +1184,15 @@ do_patch() {
     [[ -f "$(get_first_subdir -f)/do_not_patch" ]] &&
         return
 
+    # Let Bash open the patch so native tools do not need the MSYS filename spelling.
     if [[ -f $patchName ]]; then
         if $am; then
-            if ! git apply -3 --check --ignore-space-change --ignore-whitespace "$patchName" > /dev/null 2>&1 &&
+            if ! git apply -3 --check --ignore-space-change --ignore-whitespace < "$patchName" > /dev/null 2>&1 &&
                 git config --get remote.origin.partialclonefilter > /dev/null 2>&1; then
                 git fetch -q --refetch --no-filter
             fi
-            git apply -3 --check --ignore-space-change --ignore-whitespace "$patchName" > /dev/null 2>&1 &&
-                git am -q -3 --ignore-whitespace --no-gpg-sign "$patchName" > /dev/null 2>&1 &&
+            git apply -3 --check --ignore-space-change --ignore-whitespace < "$patchName" > /dev/null 2>&1 &&
+                git am -q -3 --ignore-whitespace --no-gpg-sign < "$patchName" > /dev/null 2>&1 &&
                 return 0
             git am -q --abort > /dev/null 2>&1
         else
@@ -1554,89 +1571,72 @@ do_makeinstall() {
     extra_script post install
 }
 
-do_hide_pacman_sharedlibs() {
-    local packages="$1"
-    local revert="$2"
-    shift 2
-    set -- $packages
-    set -- $(pacman -Qql "$@" 2> /dev/null | grep .dll.a)
-
-    for file in "$@"; do
-        if [[ -f "${file%*.dll.a}.a" ]]; then
-            if [[ -z $revert ]]; then
-                mv -f "${file}" "${file}.dyn"
-            elif [[ -n $revert && -f "${file}.dyn" && ! -f ${file} ]]; then
-                mv -f "${file}.dyn" "${file}"
-            elif [[ -n $revert && -f "${file}.dyn" ]]; then
-                rm -f "${file}.dyn"
-            fi
+do_unhide_pacman_sharedlibs() {
+    local file
+    for file in $(pacman -Qql "$@" 2> /dev/null | grep '\.dll\.a$'); do
+        [[ -f ${file%.dll.a}.a && -f $file.dyn ]] || continue
+        if [[ -f $file ]]; then
+            rm -f "$file.dyn"
+        else
+            mv -f "$file.dyn" "$file"
         fi
     done
 }
 
 do_hide_all_sharedlibs() {
     local dryrun="${dry:-n}"
-    local files
-    files="$(find /{clang64,ucrt64}/lib /{clang64/x86_64,ucrt64/x86_64}-w64-mingw32/lib -name "*.dll.a" 2> /dev/null)"
-    local tomove=()
-    for file in $files; do
-        [[ -f ${file%*.dll.a}.a ]] && tomove+=("$file")
-    done
-    if [[ -n ${tomove[*]} ]]; then
-        if [[ $dryrun == "n" ]]; then
-            printf '%s\0' "${tomove[@]}" | xargs -0ri mv -f '{}' '{}.dyn'
-        else
-            printf '%s\n' "${tomove[@]}"
-        fi
+    local file tomove=()
+    while IFS= read -r -d '' file; do
+        [[ -f ${file%.dll.a}.a ]] && tomove+=("$file")
+    done < <(find /{clang64,ucrt64}/lib /{clang64/x86_64,ucrt64/x86_64}-w64-mingw32/lib \
+        -name "*.dll.a" -print0 2> /dev/null)
+    ((${#tomove[@]})) || return 0
+    if [[ $dryrun == "n" ]]; then
+        printf '%s\0' "${tomove[@]}" | xargs -0 rename -l .dll.a .dll.a.dyn
+    else
+        printf '%s\n' "${tomove[@]}"
     fi
 }
 
 do_unhide_all_sharedlibs() {
     local dryrun="${dry:-n}"
-    local files
-    files="$(find /{ucrt64,clang64}/lib /{ucrt64/x86_64,clang64/x86_64}-w64-mingw32/lib -name "*.dll.a.dyn" 2> /dev/null)"
-    local tomove=()
-    local todelete=()
-    for file in $files; do
-        if [[ -f ${file%*.dyn} ]]; then
+    local file tomove=() todelete=()
+    while IFS= read -r -d '' file; do
+        if [[ -f ${file%.dyn} ]]; then
             todelete+=("$file")
         else
-            tomove+=("${file%*.dyn}")
+            tomove+=("$file")
         fi
-    done
+    done < <(find /{ucrt64,clang64}/lib /{ucrt64/x86_64,clang64/x86_64}-w64-mingw32/lib \
+        -name "*.dll.a.dyn" -print0 2> /dev/null)
     if [[ $dryrun == "n" ]]; then
-        printf '%s\n' "${todelete[@]}" | xargs -ri rm -f '{}'
-        printf '%s\n' "${tomove[@]}" | xargs -ri mv -f '{}.dyn' '{}'
+        ((${#todelete[@]})) && printf '%s\0' "${todelete[@]}" | xargs -0 rm -f
+        ((${#tomove[@]})) && printf '%s\0' "${tomove[@]}" | xargs -0 rename -l .dll.a.dyn .dll.a
     else
-        printf 'rm %s\n' "${todelete[@]}"
-        printf '%s\n' "${tomove[@]}"
+        ((${#todelete[@]})) && printf 'rm %s\n' "${todelete[@]}"
+        ((${#tomove[@]})) && printf '%s\n' "${tomove[@]%.dyn}"
     fi
+    return 0
+}
+
+# exact name only, reads the local db directly since each pacman start takes ~0.5s
+pacman_db_has_pkg() {
+    local entry db=/var/lib/pacman/local
+    for entry in "$db/$1"-*; do
+        [[ ${entry#"$db/$1"-} =~ ^[^-]+-[^-]+$ && -f $entry/desc ]] && return 0
+    done
+    return 1
 }
 
 do_pacman_resolve_pkgs() (
     : "${prefix=$MINGW_PACKAGE_PREFIX-}"
-    # Prefer exact matches, then provides
-    pkg=$(pacsift --exact --sync --any "${@/#/--name=$prefix}" 2> /dev/null)
-    [[ -z $pkg ]] && pkg=$(pacsift --exact --sync --any "${@/#/--provides=$prefix}" 2> /dev/null)
-    if [[ -z $pkg ]]; then
-        do_simple_print "${red}Failed to resolve pacman package '$prefix$1'.${reset}" >&2
-        return 1
-    fi
-    echo "${pkg#*/"$prefix"}"
-)
-
-is_pkg_installed() (
-    : "${prefix=$MINGW_PACKAGE_PREFIX-}"
-    # checks if a package is installed/provided by a package that is installed
-    # example is omp, which is purely a provided packge, so that fails with pacman -Qe
-    pacsift --exact --local --any --exists --provides="$prefix$1" --name="$prefix$1" > /dev/null 2>&1
+    set -o pipefail
+    pacman -Sddp --noconfirm --print-format '%n' "${@/#/$prefix}" | sed "s/^$prefix//"
 )
 
 do_pacman_install() (
-    ret=true
     prefix=$MINGW_PACKAGE_PREFIX-
     file=/etc/pac-mingw-extra.pk
-    pkgs=()
     while true; do
         case "$1" in
         -m)
@@ -1647,43 +1647,41 @@ do_pacman_install() (
         *) break ;;
         esac
     done
-    for pkg; do
-        resolved=$(do_pacman_resolve_pkgs "$pkg") || return 1
-        for line in $resolved; do
-            if ! is_pkg_installed "$line"; then
-                pkgs+=("$line")
-            fi
-        done
-    done
 
-    for pkg in "${pkgs[@]}"; do
-        do_simple_print -n "Installing $pkg... "
-        if pacman -S \
-            --noconfirm --ask=20 --needed \
-            --overwrite "/usr/*" \
-            --overwrite "/ucrt64/*" \
-            --overwrite "/mingw64/*" \
-            --overwrite "/mingw32/*" \
-            --overwrite "/clang64/*" \
-            "$prefix$pkg" > /dev/null 2>&1; then
-            pacman -D --asexplicit "$prefix$pkg" > /dev/null 2>&1
-            echo "$pkg" >> $file
-            echo "done"
-        else
-            ret=false
-            echo "failed"
-        fi
+    missing=()
+    for pkg; do
+        pacman_db_has_pkg "$prefix$pkg" || missing+=("$prefix$pkg")
     done
-    sort -uo $file{,} > /dev/null 2>&1
+    ((${#missing[@]})) || return 0
+    out=$(pacman -T "${missing[@]}" 2> /dev/null)
+    case $? in
+    0) return 0 ;;
+    127) mapfile -t missing <<< "$out" ;;
+    esac
+
+    resolved=$(do_pacman_resolve_pkgs "${missing[@]#"$prefix"}") || return 1
+    mapfile -t pkgs < <(sort -u <<< "$resolved")
+
+    do_simple_print -n "Installing ${pkgs[*]}... "
+    if ! pacman -S --noconfirm --ask=20 --needed \
+        --overwrite "/usr/*" \
+        --overwrite "/ucrt64/*" \
+        --overwrite "/clang64/*" \
+        "${pkgs[@]/#/$prefix}" > /dev/null 2>&1; then
+        echo "failed"
+        return 1
+    fi
+    # -S --asexplicit would mark the pulled in dependencies explicit too
+    pacman -D --asexplicit "${pkgs[@]/#/$prefix}" > /dev/null 2>&1
+    printf '%s\n' "${pkgs[@]}" >> "$file"
+    sort -uo "$file"{,} > /dev/null 2>&1
     do_hide_all_sharedlibs
-    $ret
+    echo "done"
 )
 
 do_pacman_remove() (
-    ret=true
     prefix=$MINGW_PACKAGE_PREFIX-
     file=/etc/pac-mingw-extra.pk
-    pkgs=()
     while true; do
         case "$1" in
         -m)
@@ -1694,29 +1692,30 @@ do_pacman_remove() (
         *) break ;;
         esac
     done
-    for pkg; do
-        for line in $(do_pacman_resolve_pkgs "$pkg"); do
-            if is_pkg_installed "$line"; then
-                pkgs+=("$line")
-            fi
-        done
-    done
 
-    for pkg in "${pkgs[@]}"; do
-        sed -i "/^${pkg}$/d" "$file" > /dev/null 2>&1
-        do_simple_print -n "Uninstalling $pkg... "
-        do_hide_pacman_sharedlibs "$prefix$pkg" revert
-        if pacman -Rs --noconfirm --ask=20 "$prefix$pkg" > /dev/null 2>&1; then
-            echo "done"
-        else
-            ret=false
-            pacman -D --asdeps "$prefix$pkg" > /dev/null 2>&1
-            echo "failed"
-        fi
+    pkgs=()
+    for pkg; do
+        pacman_db_has_pkg "$prefix$pkg" && pkgs+=("$prefix$pkg")
     done
-    sort -uo "$file"{,} > /dev/null 2>&1
-    do_hide_all_sharedlibs
-    $ret
+    ((${#pkgs[@]})) || return 0
+    sed -i "$(printf '/^%s$/d;' "${pkgs[@]#"$prefix"}")" "$file" > /dev/null 2>&1
+
+    do_simple_print -n "Uninstalling ${pkgs[*]#"$prefix"}... "
+    mapfile -t removing < <(pacman -Rsu -p --print-format '%n' "${pkgs[@]}" 2> /dev/null | grep -v ' ')
+    if ((${#removing[@]})); then
+        do_unhide_pacman_sharedlibs "${removing[@]}"
+        pacman -Rnsu --noconfirm --ask=20 "${pkgs[@]}" > /dev/null 2>&1 || do_hide_all_sharedlibs
+    fi
+    kept=()
+    for pkg in "${pkgs[@]}"; do
+        pacman_db_has_pkg "$pkg" && kept+=("$pkg")
+    done
+    if ((${#kept[@]})); then
+        pacman -D --asdeps "${kept[@]}" > /dev/null 2>&1
+        echo "failed, still needed: ${kept[*]#"$prefix"}"
+        return 1
+    fi
+    echo "done"
 )
 
 do_prompt() {
@@ -1796,15 +1795,17 @@ create_debug_link() {
     done
 }
 
-# do_dlltool lib.a a.def
+# do_dlltool lib.a a.def [dlltool options]
 do_dlltool() (
-    if dlltool --help | grep -q llvm; then
+    local lib="$1" def="$2"
+    shift 2
+    if grep -q llvm < <(dlltool --help); then
         # llvm's dlltool does not support delay import libraries.
         # Until I can find a better way than just injecting `-Wl,--delayload=a.dll` into the LDFLAGS,
         # ignore them for now.
-        exec llvm-dlltool -k -l "$1" -d "$2"
+        exec llvm-dlltool -k -l "$lib" -d "$def" "$@"
     fi
-    exec dlltool -k -y "$1" -d "$2" -A
+    exec dlltool -k -y "$lib" -d "$def" -A "$@"
 )
 
 # fix_impsyms "$MINGW_PREFIX/lib/libarchive.a" libarchive
@@ -1902,7 +1903,9 @@ get_cl_path() {
     [[ $(uname -m) != x86_64 ]] && _hostbits=HostX86
 
     local basepath
-    if basepath=$(cygpath -u "$("$vswhere" -latest -all -find "VC/Tools/MSVC/*/bin/${_hostbits}/x64" | sort -uV | tail -1)") &&
+    if basepath=$(cygpath -u "$("$vswhere" -latest -all -products '*' \
+        -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 \
+        -find "VC/Tools/MSVC/*/bin/${_hostbits}/x64" | sort -uV | tail -1)") &&
         "$basepath/cl.exe" /? > /dev/null 2>&1; then
         export PATH="$basepath:$PATH"
         return 0
@@ -2020,7 +2023,10 @@ clean_suite() {
         find . -maxdepth 5 -name "ab-suite.*.log" -delete
         find . -maxdepth 5 -type d -name "build-*bit" -exec rm -rf {} +
         find . -maxdepth 2 -type d -name "build" -exec test -f "{}/CMakeCache.txt" ';' -exec rm -rf {} ';'
-        find . -maxdepth 3 -type f -name "Cargo.toml" -execdir cargo clean -q ";"
+        # only where something was built: excluded workspace crates like
+        # librsvg's afl-fuzz have a Cargo.toml that cargo can't parse alone
+        find . -maxdepth 4 -type d -name target -prune -execdir test -f Cargo.toml ";" \
+            -execdir cargo clean -q ";"
 
         if [[ -f _to_remove ]]; then
             echo -e "\\n\\t${orange}Deleting source folders...${reset}"
@@ -2174,43 +2180,18 @@ create_cmake_toolchain() {
 
 do_fix_pkgconfig_abspaths() {
     # in case the root was moved, this fixes windows abspaths
-    mkdir -p "$LOCALDESTDIR/lib/pkgconfig"
+    mkdir -p "$LOCALDESTDIR"/{lib,share}/pkgconfig
     # pkgconfig keys to find the wrong abspaths from
     local _keys="(prefix|exec_prefix|libdir|includedir)"
     # current abspath root
     local _root
     _root=$(cygpath -m "$LOCALDESTDIR")
     # find .pc files with Windows abspaths
-    grep -ElZR "${_keys}=[^/$].*" "$LOCALDESTDIR"/lib/pkgconfig | \
+    grep -ElZR "${_keys}=[^/$].*" "$LOCALDESTDIR"/{lib,share}/pkgconfig | \
         # find those with a different abspath than the current
         xargs -0r grep -LZ "$_root" | \
         # replace with current abspath
         xargs -0r sed -ri "s;${_keys}=.*$LOCALDESTDIR;\1=$_root;g"
-}
-
-do_clean_old_builds() {
-    local _old_libs=(j{config,error,morecfg,peglib}.h
-        lib{jpeg,nettle,gnurx,regex}.{,l}a
-        lib{opencore-amr{nb,wb},twolame,theora{,enc,dec},caca,magic,uchardet}.{,l}a
-        libSDL{,main}.{,l}a libopen{jpwl,mj2,jp2}.{a,pc}
-        include/{nettle,opencore-amr{nb,wb},theora,cdio,SDL,openjpeg-2.{1,2},luajit-2.0,uchardet,wels}
-        regex.h magic.h
-        {nettle,vo-aacenc,sdl,uchardet}.pc
-        {opencore-amr{nb,wb},twolame,theora{,enc,dec},caca,dcadec,libEGL,openh264}.pc
-        libcdio_{cdda,paranoia}.{{,l}a,pc}
-        twolame.h bin-audio/{twolame,cd-paranoia}.exe
-        bin-global/{{file,uchardet}.exe,sdl-config,luajit-2.0.4.exe}
-        libebur128.a ebur128.h
-        libopenh264.a
-        liburiparser.{{,l}a,pc}
-        libchromaprint.{a,pc} chromaprint.h
-        bin-global/libgcrypt-config libgcrypt.a gcrypt.h
-        lib/libgcrypt.def bin-global/{dumpsexp,hmac256,mpicalc}.exe
-        crossc.{h,pc} libcrossc.a
-        include/onig{uruma,gnu,posix}.h libonig.a oniguruma.pc
-    )
-
-    do_uninstall q all "${_old_libs[@]}"
 }
 
 grep_or_sed() {
@@ -2240,14 +2221,20 @@ grep_and_sed() {
 }
 
 do_cmake_targets_error_to_warning() {
-    local targetsfile
+    local cmake_dir="$MINGW_PREFIX/lib/cmake"
+    local -a targets_files
     if [[ "$1" == *".cmake" ]]; then
-        targetsfile="$MINGW_PREFIX/lib/cmake/$1"
+        targets_files=("$cmake_dir/$1")
     else
-        targetsfile="$MINGW_PREFIX/lib/cmake/$1/$1Targets.cmake"
+        local targets_base="$cmake_dir/$1/$1Targets"
+        targets_files=("$targets_base.cmake")
+        # Some packages export shared targets separately.
+        if [[ -f ${targets_base}_shared.cmake ]]; then
+            targets_files+=("${targets_base}_shared.cmake")
+        fi
     fi
     sed -i 's;message(FATAL_ERROR "The imported target;message(WARNING "The imported target;' \
-        "${targetsfile}"
+        "${targets_files[@]}"
 }
 
 fix_cmake_crap_exports() {
